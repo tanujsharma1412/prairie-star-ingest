@@ -1,0 +1,28 @@
+databases:
+  - name: prairie-db
+    plan: free
+    region: oregon
+    databaseName: prairie
+    postgresMajorVersion: "17"
+    ipAllowList: [] # private network only
+
+services:
+  - type: web
+    name: prairie-star-ingest
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /readyz
+    envVars:
+      - key: DB_HOST
+        fromDatabase: { name: prairie-db, property: host }
+      - key: DB_PORT
+        fromDatabase: { name: prairie-db, property: port }
+      - key: DB_NAME
+        fromDatabase: { name: prairie-db, property: database }
+      - key: DB_USER
+        fromDatabase: { name: prairie-db, property: user }
+      - key: DB_PASSWORD
+        fromDatabase: { name: prairie-db, property: password }
+      - key: API_TOKENS
+        sync: false # entered in the dashboard, never committed

@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+import com.fasterxml.jackson.annotation.JsonRawValue;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.prairiestar.ingest.merge.Claim;
 import com.prairiestar.ingest.merge.Consent;
@@ -65,6 +66,16 @@ public class MemberStore {
     }
 
     record StoredOutcome(String requestHash, Outcome outcome) {
+    }
+
+    public record PendingReview(String memberA, String memberB, String reason, Instant createdAt) {
+    }
+
+    /** payload is the row as received, so an operator can see what to fix. */
+    public record RejectedRow(String kind, String reason, @JsonRawValue String payload, Instant receivedAt) {
+    }
+
+    public record MergeEvent(String action, List<String> memberIds, Instant at) {
     }
 
     record Link(String memberId, UUID linkId, UUID goldenId, String nearKey) {
@@ -231,11 +242,62 @@ public class MemberStore {
     }
 
     void replaceReviews(String tenant, Collection<String> memberIds, List<Review> reviews) {
-        jdbc.sql("DELETE FROM match_reviews WHERE tenant_id = :tenant AND (member_a = ANY(:ids) OR member_b = ANY(:ids))")
-                .param("tenant", tenant).param("ids", array(memberIds)).update();
-        run("INSERT INTO match_reviews (tenant_id, member_a, member_b, reason) VALUES (:tenant, :a, :b, :reason)",
+        // Pairs that still need review keep their row, and so the date they were first seen.
+        jdbc.sql("DELETE FROM match_reviews WHERE tenant_id = :tenant AND (member_a = ANY(:ids) OR member_b = ANY(:ids)) "
+                        + "AND member_a || '|' || member_b <> ALL(:keep)")
+                .param("tenant", tenant).param("ids", array(memberIds))
+                .param("keep", array(reviews.stream().map(r -> r.memberA() + "|" + r.memberB()).toList())).update();
+        run("INSERT INTO match_reviews (tenant_id, member_a, member_b, reason) VALUES (:tenant, :a, :b, :reason) "
+                        + "ON CONFLICT DO NOTHING",
                 reviews.stream().map(r -> params(tenant).addValue("a", r.memberA()).addValue("b", r.memberB())
                         .addValue("reason", r.reason())).toList());
+    }
+
+    void saveMergeEvent(String tenant, StoredMember member, String action) {
+        jdbc.sql("INSERT INTO merge_audit (tenant_id, golden_id, member_ids, action) VALUES (:tenant, :id, :members, :action)")
+                .param("tenant", tenant).param("id", member.id()).param("members", array(member.member().memberIds()))
+                .param("action", action).update();
+    }
+
+    /** The newest member list with every page received, or null. A part-loaded list proves nobody missing. */
+    LocalDate newestCompleteSnapshot(String tenant) {
+        return jdbc.sql("SELECT max(snapshot_date) FROM (SELECT snapshot_date FROM ingest_pages WHERE tenant_id = :tenant "
+                        + "GROUP BY source, snapshot_date HAVING count(*) = max(total_pages)) complete")
+                .param("tenant", tenant).query((rs, n) -> Optional.ofNullable(rs.getObject(1, LocalDate.class))).single()
+                .orElse(null);
+    }
+
+    /** Pass null IDs to check the whole plan. Gaps stay open: missing from a list does not mean the care was done. */
+    void flagMissing(String tenant, LocalDate newestComplete, Collection<UUID> goldenIds) {
+        jdbc.sql("UPDATE golden_members SET flags = CASE WHEN snapshot_date < :newest "
+                        + "THEN array_append(flags, 'missing_from_export') ELSE array_remove(flags, 'missing_from_export') END "
+                        + "WHERE tenant_id = :tenant AND (snapshot_date < :newest) <> ('missing_from_export' = ANY(flags))"
+                        + (goldenIds == null ? "" : " AND golden_id = ANY(:ids)"))
+                .param("tenant", tenant).param("newest", newestComplete)
+                .param("ids", goldenIds == null ? null : goldenIds.toArray(UUID[]::new)).update();
+    }
+
+    /** Oldest first, so nothing waits forever. */
+    public List<PendingReview> reviews(String tenant, int limit) {
+        return jdbc.sql("SELECT member_a, member_b, reason, created_at FROM match_reviews WHERE tenant_id = :tenant "
+                        + "ORDER BY created_at, member_a, member_b LIMIT :limit").param("tenant", tenant).param("limit", limit)
+                .query((rs, n) -> new PendingReview(rs.getString(1), rs.getString(2), rs.getString(3), instant(rs, "created_at")))
+                .list();
+    }
+
+    public List<RejectedRow> rejected(String tenant, int limit) {
+        return jdbc.sql("SELECT kind, reason, payload, created_at FROM rejected_records WHERE tenant_id = :tenant "
+                        + "ORDER BY created_at DESC, content_hash LIMIT :limit").param("tenant", tenant).param("limit", limit)
+                .query((rs, n) -> new RejectedRow(rs.getString(1), rs.getString(2), rs.getString(3), instant(rs, "created_at")))
+                .list();
+    }
+
+    /** Every merge and split that involved any of these IDs. */
+    public List<MergeEvent> mergeHistory(String tenant, Collection<String> memberIds) {
+        return jdbc.sql("SELECT action, member_ids, created_at FROM merge_audit "
+                        + "WHERE tenant_id = :tenant AND member_ids && CAST(:ids AS text[]) ORDER BY audit_id")
+                .param("tenant", tenant).param("ids", array(memberIds))
+                .query((rs, n) -> new MergeEvent(rs.getString(1), list(rs.getArray(2)), instant(rs, "created_at"))).list();
     }
 
     private MapSqlParameterSource goldenParams(String tenant, StoredMember stored) {

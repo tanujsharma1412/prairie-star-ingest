@@ -70,10 +70,15 @@ public class IngestService {
             rows.add(new RawRow(ExportParser.member(row, snapshot, hash).memberId(), snapshot, hash, payload));
         });
         store.lock(tenant);
+        LocalDate completeBefore = store.newestCompleteSnapshot(tenant);
         store.savePage(tenant, snapshot, page, totalPages);
         store.saveRejected(tenant, rejected);
         int added = store.saveRaw(tenant, rows);
         rebuild(tenant, rows.stream().map(RawRow::memberId).collect(Collectors.toSet()));
+        LocalDate complete = store.newestCompleteSnapshot(tenant);
+        if (complete != null && !complete.equals(completeBefore)) {
+            store.flagMissing(tenant, complete, null);
+        }
         return new Summary(data.size(), added, rows.size() - added, rejected.size());
     }
 
@@ -154,7 +159,25 @@ public class IngestService {
             reviews.addAll(result.reviews());
         }
         store.replaceGolden(tenant, oldGolden, golden);
+        recordChanges(tenant, groups.values(), golden);
+        LocalDate complete = store.newestCompleteSnapshot(tenant);
+        if (complete != null) {
+            store.flagMissing(tenant, complete, golden.stream().map(StoredMember::id).toList());
+        }
         store.replaceReviews(tenant, linkIds.keySet(), reviews);
+    }
+
+    /** Writes history only when the IDs that make up a person change, so a replay adds nothing. */
+    private void recordChanges(String tenant, Collection<List<Link>> groups, List<StoredMember> golden) {
+        Collection<Set<String>> before = groups.stream().flatMap(Collection::stream)
+                .collect(Collectors.groupingBy(Link::goldenId, Collectors.mapping(Link::memberId, Collectors.toSet()))).values();
+        for (StoredMember person : golden) {
+            Set<String> ids = Set.copyOf(person.member().memberIds());
+            if (!before.contains(ids)) {
+                boolean split = before.stream().anyMatch(old -> old.containsAll(ids));
+                store.saveMergeEvent(tenant, person, split ? "split" : "merged");
+            }
+        }
     }
 
     private Map<String, List<MemberRecord>> byMember(List<RawRow> rows) {

@@ -46,6 +46,16 @@ public class MemberController {
     /** Takes the opaque ID or a source ID. Either finds the merged person. */
     @GetMapping("/{id}")
     public StoredMember get(@RequestAttribute(Caller.ATTRIBUTE) Caller caller, @PathVariable String id) {
+        return find(caller, id);
+    }
+
+    /** Shows which IDs were joined or separated, and when. */
+    @GetMapping("/{id}/merges")
+    public List<MemberStore.MergeEvent> merges(@RequestAttribute(Caller.ATTRIBUTE) Caller caller, @PathVariable String id) {
+        return store.mergeHistory(caller.tenant(), find(caller, id).member().memberIds());
+    }
+
+    private StoredMember find(Caller caller, String id) {
         return store.find(caller.tenant(), id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Member not found"));
     }

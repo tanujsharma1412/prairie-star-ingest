@@ -34,6 +34,9 @@ public final class Prioritizer {
         if (m.outreachConsent() == Consent.UNKNOWN) {
             reasons.add("consent not asked yet, ask on this call");
         }
+        if (m.flags().contains("missing_from_export")) {
+            reasons.add("not in the newest member list, check coverage first");
+        }
         return reasons;
     }
 }

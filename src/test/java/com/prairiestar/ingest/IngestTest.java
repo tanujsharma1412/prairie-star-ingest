@@ -11,12 +11,6 @@ import org.junit.jupiter.api.Test;
 
 class IngestTest extends DataTest {
 
-    /** Everything except the random IDs and write times. */
-    private List<String> golden(String tenant) {
-        return jdbc.sql("SELECT (to_jsonb(g) - 'tenant_id' - 'golden_id' - 'updated_at')::text FROM golden_members g "
-                + "WHERE tenant_id = :t ORDER BY member_ids").param("t", tenant).query(String.class).list();
-    }
-
     private static String row(String id, String first, String phone, String consent) {
         return """
                 {"member_id":"%s","first_name":"%s","last_name":"Testcase","sex":"F","birth_year":1960,"phone":"%s",

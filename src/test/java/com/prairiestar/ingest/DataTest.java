@@ -52,4 +52,10 @@ abstract class DataTest extends ApiTest {
     static String page(String snapshot, String... rows) {
         return "{\"snapshot_date\":\"" + snapshot + "\",\"page\":1,\"total_pages\":1,\"data\":[" + String.join(",", rows) + "]}";
     }
+
+    /** Everything except the random IDs and write times. */
+    List<String> golden(String tenant) {
+        return jdbc.sql("SELECT (to_jsonb(g) - 'tenant_id' - 'golden_id' - 'updated_at')::text FROM golden_members g "
+                + "WHERE tenant_id = :t ORDER BY member_ids").param("t", tenant).query(String.class).list();
+    }
 }

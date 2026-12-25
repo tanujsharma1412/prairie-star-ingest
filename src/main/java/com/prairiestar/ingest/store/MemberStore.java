@@ -34,6 +34,9 @@ import tools.jackson.databind.json.JsonMapper;
 public class MemberStore {
 
     static final String SOURCE = "orchard";
+    private static final String CALLABLE =
+            " WHERE tenant_id = :tenant AND care_manager = :manager AND cardinality(exclusions) = 0";
+    private static final String LANGUAGE = " AND preferred_language = :language";
 
     private final JdbcClient jdbc;
     private final NamedParameterJdbcTemplate batch;
@@ -71,6 +74,36 @@ public class MemberStore {
                         + "WHERE l.tenant_id = :tenant AND " + (link == null ? "l.member_id = :id" : "l.link_id = :id"))
                 .param("tenant", tenant).param("id", link == null ? id : link)
                 .query(this::golden).optional();
+    }
+
+    /** Every filter is optional. Ordered by ID so that the last ID of a page is the cursor for the next. */
+    public List<StoredMember> search(String tenant, String careManager, String gap, String language, UUID after, int limit) {
+        // shortcut: only care_manager has an index, add one for gap or language if they are used alone on a large plan.
+        return jdbc.sql("SELECT * FROM golden_members WHERE tenant_id = :tenant"
+                        + (careManager == null ? "" : " AND care_manager = :manager")
+                        + (gap == null ? "" : " AND :gap = ANY(open_gaps)")
+                        + (language == null ? "" : " AND preferred_language = :language")
+                        + (after == null ? "" : " AND golden_id > :after")
+                        + " ORDER BY golden_id LIMIT :limit")
+                .param("tenant", tenant).param("manager", careManager).param("gap", gap).param("language", language)
+                .param("after", after).param("limit", limit)
+                .query(this::golden).list();
+    }
+
+    /** People who may be called, most urgent first. The golden_worklist index holds this exact order. */
+    public List<StoredMember> worklist(String tenant, String careManager, String language, int offset, int limit) {
+        return jdbc.sql("SELECT * FROM golden_members" + CALLABLE + (language == null ? "" : LANGUAGE)
+                        + " ORDER BY phone_usable DESC, risk_rank DESC, cardinality(open_gaps) DESC, "
+                        + "last_contact_at ASC NULLS FIRST, golden_id LIMIT :limit OFFSET :offset")
+                .param("tenant", tenant).param("manager", careManager).param("language", language)
+                .param("limit", limit).param("offset", offset)
+                .query(this::golden).list();
+    }
+
+    public int worklistSize(String tenant, String careManager, String language) {
+        return jdbc.sql("SELECT count(*) FROM golden_members" + CALLABLE + (language == null ? "" : LANGUAGE))
+                .param("tenant", tenant).param("manager", careManager).param("language", language)
+                .query(Integer.class).single();
     }
 
     /** One ingest at a time per tenant, held until the transaction ends. */

@@ -9,7 +9,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
 
-/** Takes the export files unchanged. Sending a file again is safe. */
+/** Takes the export files unchanged, v1 or v2. Sending a file again is safe. */
 @RestController
 @RequestMapping("/v1/ingest")
 public class IngestController {
@@ -24,6 +24,13 @@ public class IngestController {
     public IngestService.Summary members(@RequestAttribute(Caller.ATTRIBUTE) Caller caller, @RequestBody JsonNode body) {
         caller.requireAdmin();
         return ingest.members(caller.tenant(), body);
+    }
+
+    /** Re-merges everyone from what is stored and reports what changed. */
+    @PostMapping("/rebuild")
+    public IngestService.RebuildReport rebuild(@RequestAttribute(Caller.ATTRIBUTE) Caller caller) {
+        caller.requireAdmin();
+        return ingest.rebuildAll(caller.tenant());
     }
 
     @PostMapping("/claims")

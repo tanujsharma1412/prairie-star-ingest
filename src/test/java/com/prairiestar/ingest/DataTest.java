@@ -22,7 +22,7 @@ abstract class DataTest extends ApiTest {
     @BeforeEach
     void emptyTestDatabase() {
         jdbc.sql("TRUNCATE raw_records, claims, member_links, golden_members, outcomes, ingest_pages, "
-                + "match_reviews, rejected_records, merge_audit").update();
+                + "match_reviews, rejected_records, merge_audit, identity_confirmations").update();
     }
 
     ResultActions send(String token, String kind, String body) throws Exception {

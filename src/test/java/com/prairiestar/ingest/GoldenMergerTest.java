@@ -29,7 +29,7 @@ class GoldenMergerTest {
             Consent consent, LocalDate deceased, String... gaps) {
         return new MemberRecord(id, snapshot, id + snapshot + contact, first, "Testcase", sex, 1960, "en", phone, "Ito M.",
                 "High", List.of(gaps), contact == null ? null : Instant.parse(contact), contact == null ? null : "voicemail",
-                consent, deceased);
+                consent, deceased, null);
     }
 
     private static MemberRecord row(String id, String first, String phone, String contact, String... gaps) {

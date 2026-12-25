@@ -1,6 +1,8 @@
 package com.prairiestar.ingest.store;
 
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -17,12 +19,14 @@ import java.util.stream.Collectors;
 import com.prairiestar.ingest.merge.Contact;
 import com.prairiestar.ingest.merge.GoldenMerger;
 import com.prairiestar.ingest.merge.MemberRecord;
+import com.prairiestar.ingest.merge.Normalizer;
 import com.prairiestar.ingest.store.ExportParser.InvalidRecord;
 import com.prairiestar.ingest.store.MemberStore.ClaimRow;
 import com.prairiestar.ingest.store.MemberStore.Link;
 import com.prairiestar.ingest.store.MemberStore.RawRow;
 import com.prairiestar.ingest.store.MemberStore.Rejected;
 import com.prairiestar.ingest.store.MemberStore.StoredMember;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,18 +42,92 @@ public class IngestService {
     private final MemberStore store;
     private final JsonMapper json;
     private final JsonMapper canonical;
+    private final Set<String> feeds;
 
-    IngestService(MemberStore store, JsonMapper json) {
+    /** feeds is v1,v2 or either one. Switching a feed off refuses its new files and keeps everything already received. */
+    IngestService(MemberStore store, JsonMapper json, @Value("${app.feeds}") Set<String> feeds) {
+        if (feeds.isEmpty() || !Set.of("v1", "v2").containsAll(feeds)) {
+            throw new IllegalStateException("FEEDS must be v1, v2 or v1,v2");
+        }
+        this.feeds = feeds;
         this.store = store;
         this.json = json;
         this.canonical = json.rebuild().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).build();
     }
 
-    public record Summary(int received, int added, int alreadyStored, int rejected) {
+    public record Summary(int received, int added, int alreadyStored, int rejected, int peopleChanged) {
     }
 
+    /** What a full re-merge did, and what still needs a person. */
+    public record RebuildReport(int people, int peopleChanged, int identityConflicts, int careManagerConflicts,
+            int possibleDuplicates) {
+    }
+
+    /** Takes either feed. v2 files say so in schema_version; v1 files have none. */
     @Transactional
     public Summary members(String tenant, JsonNode body) {
+        JsonNode version = body.get("schema_version");
+        if (version == null) {
+            requireFeed("v1");
+            return v1(tenant, body);
+        }
+        if (!version.isString() || !version.stringValue().startsWith("2.")) {
+            throw badRequest("schema_version is not supported");
+        }
+        requireFeed("v2");
+        return v2(tenant, body);
+    }
+
+    private void requireFeed(String feed) {
+        if (!feeds.contains(feed)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "The " + feed + " feed is switched off");
+        }
+    }
+
+    /** v2 files hold changes only, so they never show that anyone is missing. */
+    private Summary v2(String tenant, JsonNode body) {
+        List<RawRow> rows = new ArrayList<>();
+        List<Rejected> rejected = new ArrayList<>();
+        JsonNode records = list(body, "records");
+        Instant now = Instant.now();
+        each(records, "member", rejected, row -> {
+            JsonNode converted = ExportParser.fromV2(row, now);
+            LocalDate day = ExportParser.instant(converted, "source_updated_at").atOffset(ZoneOffset.UTC).toLocalDate();
+            String hash = ExportParser.sha256("v2\n" + canonicalJson(row));
+            rows.add(new RawRow(ExportParser.member(converted, day, hash).memberId(), day, hash, canonicalJson(converted)));
+        });
+        store.lock(tenant);
+        store.saveRejected(tenant, rejected);
+        int added = store.saveRaw(tenant, rows);
+        int changed = rebuild(tenant, rows.stream().map(RawRow::memberId).collect(Collectors.toSet()));
+        return new Summary(records.size(), added, rows.size() - added, rejected.size(), changed);
+    }
+
+    /** Re-merges everyone from the stored rows. shortcut: one transaction for the whole plan, batch it for millions. */
+    @Transactional
+    public RebuildReport rebuildAll(String tenant) {
+        store.lock(tenant);
+        int changed = rebuild(tenant, Set.copyOf(store.memberIds(tenant)));
+        return new RebuildReport(store.people(tenant), changed, store.flagged(tenant, "identity_conflict"),
+                store.flagged(tenant, "care_manager_conflict"), store.flagged(tenant, "possible_duplicate"));
+    }
+
+    /** Lifts the hold on a member whose ID changed identity. The caller repeats what they checked, so a stale view fails. */
+    @Transactional
+    public StoredMember confirmIdentity(String tenant, String id, String lastName, int birthYear) {
+        store.lock(tenant);
+        String member = store.memberId(tenant, id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Member not found"));
+        String current = store.links(tenant, Set.of(member)).getFirst().nearKey();
+        if (!current.equals(Normalizer.name(lastName) + "|" + birthYear)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "last_name and birth_year do not match the current record");
+        }
+        store.saveConfirmation(tenant, member, current);
+        rebuild(tenant, Set.of(member));
+        return store.find(tenant, member).orElseThrow();
+    }
+
+    private Summary v1(String tenant, JsonNode body) {
         LocalDate snapshot;
         try {
             snapshot = ExportParser.date(body, "snapshot_date");
@@ -74,12 +152,12 @@ public class IngestService {
         store.savePage(tenant, snapshot, page, totalPages);
         store.saveRejected(tenant, rejected);
         int added = store.saveRaw(tenant, rows);
-        rebuild(tenant, rows.stream().map(RawRow::memberId).collect(Collectors.toSet()));
+        int changed = rebuild(tenant, rows.stream().map(RawRow::memberId).collect(Collectors.toSet()));
         LocalDate complete = store.newestCompleteSnapshot(tenant);
         if (complete != null && !complete.equals(completeBefore)) {
             store.flagMissing(tenant, complete, null);
         }
-        return new Summary(data.size(), added, rows.size() - added, rejected.size());
+        return new Summary(data.size(), added, rows.size() - added, rejected.size(), changed);
     }
 
     @Transactional
@@ -93,8 +171,8 @@ public class IngestService {
         store.saveRejected(tenant, rejected);
         int added = store.saveClaims(tenant, rows);
         // A claim for a member we have not seen yet stays stored and applies when that member arrives.
-        rebuild(tenant, rows.stream().map(r -> r.claim().memberId()).collect(Collectors.toSet()));
-        return new Summary(data.size(), added, rows.size() - added, rejected.size());
+        int changed = rebuild(tenant, rows.stream().map(r -> r.claim().memberId()).collect(Collectors.toSet()));
+        return new Summary(data.size(), added, rows.size() - added, rejected.size(), changed);
     }
 
     public record SavedOutcome(MemberStore.Outcome outcome, boolean replayed) {
@@ -126,9 +204,9 @@ public class IngestService {
 
     /**
      * Rebuilds even when every row was already stored, so sending a file again also repairs golden records
-     * after a rule change.
+     * after a rule change. Returns how many people ended up different.
      */
-    private void rebuild(String tenant, Set<String> touched) {
+    private int rebuild(String tenant, Set<String> touched) {
         Set<String> nearKeys = store.links(tenant, touched).stream().map(Link::nearKey).collect(Collectors.toSet());
         byMember(store.raw(tenant, touched)).forEach((id, versions) -> {
             GoldenMerger.Identity identity = GoldenMerger.identity(versions);
@@ -147,6 +225,9 @@ public class IngestService {
         var claims = store.claims(tenant, linkIds.keySet()).stream().collect(Collectors.groupingBy(c -> c.memberId()));
         var contacts = store.contacts(tenant, linkIds.keySet()).stream().collect(Collectors.groupingBy(c -> c.memberId()));
 
+        Map<String, String> confirmed = store.confirmations(tenant, linkIds.keySet());
+        Set<StoredMember> before = Set.copyOf(store.byGoldenId(tenant, oldGolden));
+
         List<StoredMember> golden = new ArrayList<>();
         List<GoldenMerger.Review> reviews = new ArrayList<>();
         for (List<Link> group : groups.values()) {
@@ -154,7 +235,7 @@ public class IngestService {
             GoldenMerger.Result result = GoldenMerger.merge(
                     ids.stream().flatMap(id -> records.get(id).stream()).toList(),
                     ids.stream().flatMap(id -> claims.getOrDefault(id, List.of()).stream()).toList(),
-                    ids.stream().flatMap(id -> contacts.getOrDefault(id, List.of()).stream()).toList());
+                    ids.stream().flatMap(id -> contacts.getOrDefault(id, List.of()).stream()).toList(), confirmed);
             result.members().forEach(m -> golden.add(new StoredMember(linkIds.get(m.memberIds().getFirst()), m)));
             reviews.addAll(result.reviews());
         }
@@ -165,6 +246,8 @@ public class IngestService {
             store.flagMissing(tenant, complete, golden.stream().map(StoredMember::id).toList());
         }
         store.replaceReviews(tenant, linkIds.keySet(), reviews);
+        return (int) store.byGoldenId(tenant, golden.stream().map(StoredMember::id).toList()).stream()
+                .filter(m -> !before.contains(m)).count();
     }
 
     /** Writes history only when the IDs that make up a person change, so a replay adds nothing. */
@@ -189,6 +272,9 @@ public class IngestService {
     private void each(JsonNode data, String kind, List<Rejected> rejected, Consumer<JsonNode> accept) {
         for (JsonNode row : data) {
             try {
+                if (canonicalJson(row).contains("\\u0000")) {
+                    throw new InvalidRecord("row holds an invalid character");
+                }
                 accept.accept(row);
             } catch (InvalidRecord e) {
                 String payload = canonicalJson(row);
@@ -204,11 +290,15 @@ public class IngestService {
     }
 
     private static JsonNode data(JsonNode body) {
-        JsonNode data = body.get("data");
-        if (data == null || !data.isArray()) {
-            throw badRequest("data must be a list");
+        return list(body, "data");
+    }
+
+    private static JsonNode list(JsonNode body, String field) {
+        JsonNode list = body.get(field);
+        if (list == null || !list.isArray()) {
+            throw badRequest(field + " must be a list");
         }
-        return data;
+        return list;
     }
 
     private static ResponseStatusException badRequest(String reason) {

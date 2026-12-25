@@ -27,18 +27,20 @@ API_TOKEN=local-admin-token-for-testing scripts/load.sh
 
 Run `load.sh` a second time and every line should say `"added":0`. Set `BASE_URL` to load a different server.
 
-`API_TOKENS` is a comma-separated list of `token:tenant:role`. Tokens need at least 24 characters. An `admin` can do everything. A `reader` can look people up and log calls, but can't load files, see rejected rows or open the status page. Database settings come from `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`. [render.yaml](render.yaml) deploys the service and its database to Render.
+`API_TOKENS` is a comma-separated list of `token:tenant:role`. Tokens need at least 24 characters. An `admin` can do everything. A `reader` can look people up and log calls, but can't load files, see rejected rows or open the status page. `FEEDS` sets which member feeds are accepted: `v1`, `v2` or `v1,v2` (the default). Database settings come from `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`. [render.yaml](render.yaml) deploys the service and its database to Render.
 
 ## API
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/ingest/members`, `POST /v1/ingest/claims` | Load an export file unchanged. Safe to repeat |
+| `POST /v1/ingest/members`, `POST /v1/ingest/claims` | Load an export file unchanged. Members can be v1 or v2. Safe to repeat |
+| `POST /v1/ingest/rebuild` | Merge everyone again from the stored rows and report what changed |
 | `GET /v1/members/{id}` | One person, by opaque ID or any source ID they have had |
-| `GET /v1/members?care_manager=&gap=&language=&cursor=&limit=` | Search. Every filter is optional |
+| `GET /v1/members?care_manager=&gap=&language=&flag=&cursor=&limit=` | Search. Every filter is optional |
 | `GET /v1/care-managers/{name}/worklist?language=&offset=&limit=` | People to call, most urgent first, with the reasons for each rank |
 | `POST /v1/members/{id}/outcomes` | Log a call. Needs an `Idempotency-Key` header |
 | `GET /v1/members/{id}/merges` | Which IDs were joined or separated, and when |
+| `POST /v1/members/{id}/identity-confirmation` | Put a held person back on the call list after checking who they are |
 | `GET /v1/reviews` | Pairs that may be the same person |
 | `GET /v1/rejected` | Rows that could not be read, with the reason |
 | `GET /admin` | Status page of counts. In a browser, use any username and an admin token as the password |
@@ -65,6 +67,26 @@ Every row is stored as it arrived, keyed by a hash of its content, so loading a 
 
 **Privacy.** The tenant comes only from the token, and every query is limited to it. Logs record the route template (`/v1/members/{id}`) and leave out the real path, the body and member IDs.
 
+## The move to Orchard's v2 feed
+
+Both formats go to the same endpoint, which recognises v2 by its `schema_version`. A v2 record is converted to the v1 layout and stored with the original beside it. Unknown fields are kept and ignored. If consent isn't where the mapping says it should be, the record is set aside, so a moved field can't be read as "unknown".
+
+**Which feed wins.** The newest source row does. v2 rows are dated by `source_updated_at`, v1 rows by the date of their list. An empty last contact in v2 doesn't erase a known one.
+
+**IDs that changed identity.** Four IDs in the first v2 file also exist in v1, and all four now have a different name, birth year and phone. `SYN-M-233704`, for example, was Vernon Bautista and is now Harold Lindqvist. When both the last name and the birth year change, the service doesn't mix the two people's details. It holds that member off the call list until an admin confirms who they are, because discussing someone's care with the wrong person is worse than a late call. A revoked consent or a death under either name still blocks calls. `GET /v1/members?flag=identity_conflict` lists them. To release one:
+
+```bash
+curl -X POST "$BASE_URL/v1/members/SYN-M-354862/identity-confirmation" \
+  -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"last_name":"Okafor","birth_year":1956}'
+```
+
+**Result.** After the first v2 file there are 113 people, 101 of them to call. Before it there were 112 and 104. Two of the four conflicts would be off the list anyway, one through revoked consent and one through a death.
+
+**Partial files.** We assume every v2 file holds changes only, since nobody has promised a full list. So v2 never marks anyone as missing, and once v1 stops the service can't tell when a member leaves the plan.
+
+**Rollback.** Set `FEEDS=v1`. New v2 files are then refused, and everything already received stays, including revocations and deaths. Don't redeploy the older version: it has no hold, so it would put people with an identity conflict back on the call list.
+
 ## Data issues found
 
 | What I found | What the service does |
@@ -81,7 +103,7 @@ Every row is stored as it arrived, keyed by a hash of its content, so loading a 
 | 4 claims arrived before the snapshot, though the file is described as arriving after it | Goes by the year of service, not the arrival date |
 | The member list is dated 2026-12-15 | Shows its age on the status page |
 
-That leaves 104 people to call and 4 gaps closed. The tests check both numbers.
+That leaves 104 people to call and 4 gaps closed from the v1 files. The tests check both numbers.
 
 ## Assumptions
 

@@ -19,3 +19,4 @@ send() {
 
 for page in members_page_*.json; do send members "$page"; done
 send claims recent_claims.json
+send members members_v2_delta.json

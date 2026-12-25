@@ -34,10 +34,11 @@ public class MemberController {
             @RequestParam(name = "care_manager", required = false) String careManager,
             @RequestParam(required = false) String gap,
             @RequestParam(required = false) String language,
+            @RequestParam(required = false) String flag,
             @RequestParam(required = false) UUID cursor,
             @RequestParam(defaultValue = "50") int limit) {
         WorklistController.checkLimit(limit);
-        List<StoredMember> found = store.search(caller.tenant(), careManager, gap, language, cursor, limit + 1);
+        List<StoredMember> found = store.search(caller.tenant(), careManager, gap, language, flag, cursor, limit + 1);
         boolean more = found.size() > limit;
         List<StoredMember> page = more ? found.subList(0, limit) : found;
         return new Page(page, more ? page.getLast().id() : null);

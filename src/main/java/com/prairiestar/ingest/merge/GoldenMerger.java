@@ -18,10 +18,13 @@ import java.util.stream.Collectors;
  */
 public final class GoldenMerger {
 
-    /** Newest contact first, then newest snapshot. ID and hash only make ties repeatable. */
+    private static final Comparator<MemberRecord> NEWEST_CONTACT_FIRST =
+            Comparator.comparing(MemberRecord::lastContactAt, Comparator.nullsFirst(Comparator.<Instant>naturalOrder())).reversed();
+
+    /** Newest source row first, whichever feed it came from, then newest contact. ID and hash only make ties repeatable. */
     private static final Comparator<MemberRecord> NEWEST_FIRST = Comparator
-            .comparing(MemberRecord::lastContactAt, Comparator.nullsFirst(Comparator.<Instant>naturalOrder())).reversed()
-            .thenComparing(MemberRecord::snapshotDate, Comparator.reverseOrder())
+            .comparing(MemberRecord::observedAt).reversed()
+            .thenComparing(NEWEST_CONTACT_FIRST)
             .thenComparing(MemberRecord::memberId)
             .thenComparing(MemberRecord::contentHash);
 
@@ -40,17 +43,40 @@ public final class GoldenMerger {
     }
 
     public static Identity identity(Collection<MemberRecord> versions) {
-        List<MemberRecord> sorted = versions.stream().sorted(NEWEST_FIRST).toList();
+        List<MemberRecord> sorted = samePerson(versions);
         MemberRecord newest = sorted.getFirst();
         String first = Normalizer.firstName(newest.firstName());
-        String near = Normalizer.name(newest.lastName()) + "|" + newest.birthYear();
+        String near = nearKey(newest);
         String phone = Normalizer.phone(newestValidPhone(sorted));
         String sex = newest.sex();
         return new Identity(near, phone == null || sex == null ? null : String.join("|", near, first, sex, phone), first);
     }
 
-    /** Merges every member ID that shares a last name and birth year. Neither merges nor reviews cross that boundary. */
+    public static String nearKey(MemberRecord r) {
+        return Normalizer.name(r.lastName()) + "|" + r.birthYear();
+    }
+
+    /**
+     * The versions that describe the same person as the newest one, newest first. A changed last name or a corrected
+     * birth year is normal. When both change, the ID may have been given to someone else, so their details are not mixed.
+     */
+    private static List<MemberRecord> samePerson(Collection<MemberRecord> versions) {
+        List<MemberRecord> sorted = versions.stream().sorted(NEWEST_FIRST).toList();
+        MemberRecord newest = sorted.getFirst();
+        return sorted.stream().filter(r -> r.birthYear() == newest.birthYear()
+                || Normalizer.name(r.lastName()).equals(Normalizer.name(newest.lastName()))).toList();
+    }
+
     public static Result merge(Collection<MemberRecord> records, Collection<Claim> claims, Collection<Contact> contacts) {
+        return merge(records, claims, contacts, Map.of());
+    }
+
+    /**
+     * Merges every member ID that shares a last name and birth year. Neither merges nor reviews cross that boundary.
+     * confirmed maps a member ID to the identity an admin has checked.
+     */
+    public static Result merge(Collection<MemberRecord> records, Collection<Claim> claims, Collection<Contact> contacts,
+            Map<String, String> confirmed) {
         Map<String, List<MemberRecord>> byId =
                 records.stream().collect(Collectors.groupingBy(MemberRecord::memberId, TreeMap::new, Collectors.toList()));
         Map<String, List<String>> clusters = new TreeMap<>();
@@ -64,7 +90,7 @@ public final class GoldenMerger {
 
         List<List<String>> groups = clusters.values().stream()
                 .sorted(Comparator.comparing((List<String> ids) -> ids.getFirst())).toList();
-        List<GoldenMember> merged = groups.stream().map(ids -> combine(ids, byId, claims, contacts)).toList();
+        List<GoldenMember> merged = groups.stream().map(ids -> combine(ids, byId, claims, contacts, confirmed)).toList();
 
         List<GoldenMember> members = new ArrayList<>();
         List<Review> reviews = new ArrayList<>();
@@ -87,24 +113,27 @@ public final class GoldenMerger {
     }
 
     private static GoldenMember combine(List<String> ids, Map<String, List<MemberRecord>> byId, Collection<Claim> claims,
-            Collection<Contact> contacts) {
-        List<MemberRecord> all = ids.stream().flatMap(id -> byId.get(id).stream()).sorted(NEWEST_FIRST).toList();
-        List<MemberRecord> current = ids.stream().map(id -> byId.get(id).stream().min(NEWEST_FIRST).orElseThrow())
-                .sorted(NEWEST_FIRST).toList();
+            Collection<Contact> contacts, Map<String, String> confirmed) {
+        List<MemberRecord> everyVersion = ids.stream().flatMap(id -> byId.get(id).stream()).sorted(NEWEST_FIRST).toList();
+        List<MemberRecord> all = ids.stream().flatMap(id -> samePerson(byId.get(id)).stream()).sorted(NEWEST_FIRST).toList();
+        List<MemberRecord> current = ids.stream().map(id -> samePerson(byId.get(id)).getFirst()).sorted(NEWEST_FIRST).toList();
+        boolean identityConflict = current.stream().anyMatch(r -> samePerson(byId.get(r.memberId())).size()
+                < byId.get(r.memberId()).size() && !nearKey(r).equals(confirmed.get(r.memberId())));
         MemberRecord newest = all.getFirst();
+        MemberRecord exported = all.stream().min(NEWEST_CONTACT_FIRST.thenComparing(NEWEST_FIRST)).orElseThrow();
         // The last contact is whichever happened latest, whether we logged it or an export reported it.
         Contact lastContact = contacts.stream().filter(c -> ids.contains(c.memberId()))
                 .max(Comparator.comparing(Contact::occurredAt).thenComparing(Contact::outcome))
-                .filter(c -> newest.lastContactAt() == null || !c.occurredAt().isBefore(newest.lastContactAt()))
-                .orElse(new Contact(newest.memberId(), newest.lastContactOutcome(), newest.lastContactAt()));
+                .filter(c -> exported.lastContactAt() == null || !c.occurredAt().isBefore(exported.lastContactAt()))
+                .orElse(new Contact(exported.memberId(), exported.lastContactOutcome(), exported.lastContactAt()));
         String phone = newestValidPhone(all);
         List<Gap> gaps = gaps(ids, byId, claims);
         List<String> open = gaps.stream().filter(g -> g.status().equals(Gap.OPEN)).map(Gap::code).toList();
-        // Consent has no timestamp, so a revocation seen in any version stands.
-        Consent consent = all.stream().map(MemberRecord::consent).anyMatch(Consent.REVOKED::equals)
+        // Neither feed says when consent changed, so a revocation seen in any version stands, even under another name.
+        Consent consent = everyVersion.stream().map(MemberRecord::consent).anyMatch(Consent.REVOKED::equals)
                 ? Consent.REVOKED
                 : current.stream().map(MemberRecord::consent).max(Comparator.naturalOrder()).orElseThrow();
-        LocalDate deceased = all.stream().map(MemberRecord::deceasedDate).filter(Objects::nonNull)
+        LocalDate deceased = everyVersion.stream().map(MemberRecord::deceasedDate).filter(Objects::nonNull)
                 .min(Comparator.naturalOrder()).orElse(null);
 
         List<String> flags = new ArrayList<>();
@@ -120,7 +149,14 @@ public final class GoldenMerger {
         if (gaps.stream().anyMatch(Gap::needsQualityReview)) {
             flags.add("needs_quality_review");
         }
+        if (identityConflict) {
+            flags.add("identity_conflict");
+        }
         List<String> exclusions = new ArrayList<>();
+        // Discussing care with the wrong person is worse than a late call.
+        if (identityConflict) {
+            exclusions.add("identity_unconfirmed");
+        }
         if (consent == Consent.REVOKED) {
             exclusions.add("consent_revoked");
         }
@@ -143,8 +179,7 @@ public final class GoldenMerger {
     private static List<Gap> gaps(List<String> ids, Map<String, List<MemberRecord>> byId, Collection<Claim> claims) {
         Map<String, Integer> measureYears = new TreeMap<>();
         for (String id : ids) {
-            MemberRecord latest = byId.get(id).stream()
-                    .min(Comparator.comparing(MemberRecord::snapshotDate).reversed().thenComparing(NEWEST_FIRST)).orElseThrow();
+            MemberRecord latest = samePerson(byId.get(id)).getFirst();
             latest.openGaps().forEach(code -> measureYears.merge(code, latest.snapshotDate().getYear(), Math::max));
         }
         List<Gap> gaps = new ArrayList<>();

@@ -50,20 +50,21 @@ public class AdminController {
                 %s%s%s%s
                 </body>
                 </html>
-                """.formatted(HtmlUtils.htmlEscape(tenant), freshness(status.snapshot(tenant)),
+                """.formatted(HtmlUtils.htmlEscape(tenant), freshness(status.snapshot(tenant), status.newestV2Record(tenant)),
                 table("Totals", status.totals(tenant)),
                 table("People to call, by care manager", status.callsByManager(tenant)),
                 table("Why people are left off the call list", status.exclusions(tenant)),
                 table("Flags to check", status.flags(tenant)));
     }
 
-    private static String freshness(StatusStore.Snapshot snapshot) {
+    private static String freshness(StatusStore.Snapshot snapshot, String newestV2) {
+        String v2 = newestV2.isEmpty() ? "" : " Newest v2 record: " + HtmlUtils.htmlEscape(newestV2) + ".";
         if (snapshot.date() == null) {
-            return "No member list has been loaded yet.";
+            return "No member list has been loaded yet." + v2;
         }
         long days = ChronoUnit.DAYS.between(snapshot.date(), LocalDate.now(ZoneOffset.UTC));
         return "Newest member list: %s (%d days old), %d of %d pages received.".formatted(
-                snapshot.date(), days, snapshot.pagesReceived(), snapshot.pagesExpected());
+                snapshot.date(), days, snapshot.pagesReceived(), snapshot.pagesExpected()) + v2;
     }
 
     private static String table(String title, Map<String, Integer> counts) {

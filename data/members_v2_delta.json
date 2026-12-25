@@ -1,0 +1,12 @@
+{
+ "schema_version": "2.0",
+ "generated_at": "2026-12-21T05:10:00Z",
+ "records": [
+  {"member_ref":"SYN-M-982819","source_updated_at":"2026-12-19T14:02:00Z","name":{"given":"Lorna","family":"Vasquez"},"gender":"F","yob":1951,"lang":"en","contact":{"phone":"612-555-0148","preferences":{"outreach":"revoked"}},"assigned_cm":"Ito M.","risk":{"tier_label":"High"},"gaps":[{"measure":"EED"}],"last_touch":{"at":null,"outcome":null},"vital":{"deceased_on":null}},
+  {"member_ref":"SYN-M-233704","source_updated_at":"2026-12-10T09:30:00Z","name":{"given":"Harold","family":"Lindqvist"},"gender":"M","yob":1948,"lang":"en","contact":{"phone":"701-555-0193","preferences":{"outreach":"granted"}},"assigned_cm":"Brooks T.","risk":{"tier_label":"Moderate"},"gaps":[{"measure":"CBP"}],"last_touch":{"at":null,"outcome":null},"vital":{"deceased_on":null}},
+  {"member_ref":"SYN-M-354862","source_updated_at":"2026-12-18T11:45:00Z","name":{"given":"Ruth","family":"Okafor"},"gender":"F","yob":1956,"lang":"es","contact":{"phone":"605-555-0117","preferences":{"outreach":"granted"}},"assigned_cm":"Farouk S.","risk":{"tier_label":"High"},"gaps":[{"measure":"BCS-E"}],"last_touch":{"at":null,"outcome":null},"vital":{"deceased_on":null}},
+  {"member_ref":"SYN-M-354862","source_updated_at":"2026-12-18T11:45:00Z","name":{"given":"Ruth","family":"Okafor"},"gender":"F","yob":1956,"lang":"es","contact":{"phone":"605-555-0117","preferences":{"outreach":"granted"}},"assigned_cm":"Farouk S.","risk":{"tier_label":"High"},"gaps":[{"measure":"BCS-E"}],"last_touch":{"at":null,"outcome":null},"vital":{"deceased_on":null}},
+  {"member_ref":"SYN-M-622914","source_updated_at":"2026-12-20T16:20:00Z","name":{"given":"Dale","family":"Thorsen"},"gender":"M","yob":1945,"lang":"en","contact":{"phone":"612-555-0172","preferences":{"outreach":"granted"}},"assigned_cm":"Ito M.","risk":{"tier_label":"High"},"gaps":[{"measure":"CBP"},{"measure":"EED"}],"last_touch":{"at":null,"outcome":null},"vital":{"deceased_on":"2026-12-17"},"x_orchard_region":"MN-N"},
+  {"member_ref":"SYN-M-900417","source_updated_at":"2026-12-20T08:00:00Z","name":{"given":"Ines","family":"Moreno"},"gender":"F","yob":1953,"lang":"es","contact":{"phone":"701-555-0126","preferences":{"outreach":"unknown"}},"assigned_cm":"Chandra P.","risk":{"tier_label":"Moderate"},"gaps":[{"measure":"BCS-E"}],"last_touch":{"at":null,"outcome":null},"vital":{"deceased_on":null}}
+ ]
+}

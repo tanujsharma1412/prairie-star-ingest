@@ -9,8 +9,10 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.annotation.JsonRawValue;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
@@ -121,16 +123,18 @@ public class MemberStore {
     }
 
     /** Every filter is optional. Ordered by ID so that the last ID of a page is the cursor for the next. */
-    public List<StoredMember> search(String tenant, String careManager, String gap, String language, UUID after, int limit) {
+    public List<StoredMember> search(String tenant, String careManager, String gap, String language, String flag,
+            UUID after, int limit) {
         // shortcut: only care_manager has an index, add one for gap or language if they are used alone on a large plan.
         return jdbc.sql("SELECT * FROM golden_members WHERE tenant_id = :tenant"
                         + (careManager == null ? "" : " AND care_manager = :manager")
                         + (gap == null ? "" : " AND :gap = ANY(open_gaps)")
                         + (language == null ? "" : " AND preferred_language = :language")
+                        + (flag == null ? "" : " AND :flag = ANY(flags)")
                         + (after == null ? "" : " AND golden_id > :after")
                         + " ORDER BY golden_id LIMIT :limit")
                 .param("tenant", tenant).param("manager", careManager).param("gap", gap).param("language", language)
-                .param("after", after).param("limit", limit)
+                .param("flag", flag).param("after", after).param("limit", limit)
                 .query(this::golden).list();
     }
 
@@ -275,6 +279,41 @@ public class MemberStore {
                         + (goldenIds == null ? "" : " AND golden_id = ANY(:ids)"))
                 .param("tenant", tenant).param("newest", newestComplete)
                 .param("ids", goldenIds == null ? null : goldenIds.toArray(UUID[]::new)).update();
+    }
+
+    List<StoredMember> byGoldenId(String tenant, Collection<UUID> ids) {
+        return jdbc.sql("SELECT * FROM golden_members WHERE tenant_id = :tenant AND golden_id = ANY(:ids)")
+                .param("tenant", tenant).param("ids", ids.toArray(UUID[]::new)).query(this::golden).list();
+    }
+
+    List<String> memberIds(String tenant) {
+        return jdbc.sql("SELECT member_id FROM member_links WHERE tenant_id = :tenant").param("tenant", tenant)
+                .query(String.class).list();
+    }
+
+    int people(String tenant) {
+        return jdbc.sql("SELECT count(*) FROM golden_members WHERE tenant_id = :tenant").param("tenant", tenant)
+                .query(Integer.class).single();
+    }
+
+    int flagged(String tenant, String flag) {
+        return jdbc.sql("SELECT count(*) FROM golden_members WHERE tenant_id = :tenant AND :flag = ANY(flags)")
+                .param("tenant", tenant).param("flag", flag).query(Integer.class).single();
+    }
+
+    void saveConfirmation(String tenant, String memberId, String nearKey) {
+        jdbc.sql("INSERT INTO identity_confirmations (tenant_id, member_id, near_key) VALUES (:tenant, :member, :near) "
+                        + "ON CONFLICT (tenant_id, member_id) DO UPDATE SET near_key = excluded.near_key, confirmed_at = now()")
+                .param("tenant", tenant).param("member", memberId).param("near", nearKey).update();
+    }
+
+    /** Member ID to confirmed identity. */
+    Map<String, String> confirmations(String tenant, Collection<String> memberIds) {
+        return jdbc.sql("SELECT member_id, near_key FROM identity_confirmations "
+                        + "WHERE tenant_id = :tenant AND member_id = ANY(:ids)")
+                .param("tenant", tenant).param("ids", array(memberIds))
+                .query((rs, n) -> Map.entry(rs.getString(1), rs.getString(2))).list().stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
     /** Oldest first, so nothing waits forever. */

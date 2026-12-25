@@ -28,6 +28,12 @@ public class StatusStore {
                 .optional().orElse(new Snapshot(null, 0, 0));
     }
 
+    /** When the source last changed a member we hold from the v2 feed, or empty before the first v2 file. */
+    public String newestV2Record(String tenant) {
+        return jdbc.sql("SELECT coalesce(max(payload ->> 'source_updated_at'), '') FROM raw_records WHERE tenant_id = :tenant")
+                .param("tenant", tenant).query(String.class).single();
+    }
+
     // shortcut: counts every row on each view, keep running totals once a plan has millions of members.
     public Map<String, Integer> totals(String tenant) {
         return counts("""

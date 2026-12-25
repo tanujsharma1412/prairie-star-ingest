@@ -15,6 +15,7 @@ import java.util.UUID;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.prairiestar.ingest.merge.Claim;
 import com.prairiestar.ingest.merge.Consent;
+import com.prairiestar.ingest.merge.Contact;
 import com.prairiestar.ingest.merge.Gap;
 import com.prairiestar.ingest.merge.GoldenMember;
 import com.prairiestar.ingest.merge.GoldenMerger.Identity;
@@ -60,20 +61,52 @@ public class MemberStore {
     record Rejected(String kind, String hash, String reason, String payload) {
     }
 
+    public record Outcome(UUID outcomeId, String memberId, String outcome, Instant occurredAt, Instant recordedAt) {
+    }
+
+    record StoredOutcome(String requestHash, Outcome outcome) {
+    }
+
     record Link(String memberId, UUID linkId, UUID goldenId, String nearKey) {
     }
 
     public Optional<StoredMember> find(String tenant, String id) {
-        UUID link = null;
-        try {
-            link = UUID.fromString(id);
-        } catch (IllegalArgumentException e) {
-            // Not an opaque ID, so look it up as a source ID.
-        }
+        UUID link = linkId(id);
         return jdbc.sql("SELECT g.* FROM member_links l JOIN golden_members g USING (tenant_id, golden_id) "
                         + "WHERE l.tenant_id = :tenant AND " + (link == null ? "l.member_id = :id" : "l.link_id = :id"))
                 .param("tenant", tenant).param("id", link == null ? id : link)
                 .query(this::golden).optional();
+    }
+
+    /** The source ID behind an opaque or source ID. */
+    Optional<String> memberId(String tenant, String id) {
+        UUID link = linkId(id);
+        return jdbc.sql("SELECT member_id FROM member_links WHERE tenant_id = :tenant AND "
+                        + (link == null ? "member_id = :id" : "link_id = :id"))
+                .param("tenant", tenant).param("id", link == null ? id : link)
+                .query(String.class).optional();
+    }
+
+    Optional<StoredOutcome> outcome(String tenant, String key) {
+        return jdbc.sql("SELECT request_hash, outcome_id, member_id, outcome, occurred_at, created_at FROM outcomes "
+                        + "WHERE tenant_id = :tenant AND idempotency_key = :key")
+                .param("tenant", tenant).param("key", key)
+                .query((rs, n) -> new StoredOutcome(rs.getString(1), new Outcome(rs.getObject(2, UUID.class), rs.getString(3),
+                        rs.getString(4), instant(rs, "occurred_at"), instant(rs, "created_at")))).optional();
+    }
+
+    void saveOutcome(String tenant, String key, String requestHash, Contact contact) {
+        jdbc.sql("INSERT INTO outcomes (tenant_id, idempotency_key, request_hash, member_id, outcome, occurred_at) "
+                        + "VALUES (:tenant, :key, :hash, :member, :outcome, :at)")
+                .param("tenant", tenant).param("key", key).param("hash", requestHash).param("member", contact.memberId())
+                .param("outcome", contact.outcome()).param("at", contact.occurredAt().atOffset(ZoneOffset.UTC)).update();
+    }
+
+    List<Contact> contacts(String tenant, Collection<String> memberIds) {
+        return jdbc.sql("SELECT member_id, outcome, occurred_at FROM outcomes "
+                        + "WHERE tenant_id = :tenant AND member_id = ANY(:ids)")
+                .param("tenant", tenant).param("ids", array(memberIds))
+                .query((rs, n) -> new Contact(rs.getString(1), rs.getString(2), instant(rs, "occurred_at"))).list();
     }
 
     /** Every filter is optional. Ordered by ID so that the last ID of a page is the cursor for the next. */
@@ -221,14 +254,12 @@ public class MemberStore {
     }
 
     private StoredMember golden(ResultSet rs, int row) throws SQLException {
-        OffsetDateTime contact = rs.getObject("last_contact_at", OffsetDateTime.class);
-        Instant contactAt = contact == null ? null : contact.toInstant();
         return new StoredMember(rs.getObject("golden_id", UUID.class), new GoldenMember(
                 list(rs.getArray("member_ids")), rs.getString("first_name"), rs.getString("last_name"), rs.getString("sex"),
                 rs.getInt("birth_year"), rs.getString("preferred_language"), rs.getString("phone"),
                 rs.getString("care_manager"), rs.getString("risk_level"),
                 json.readValue(rs.getString("gaps"), new TypeReference<List<Gap>>() { }), list(rs.getArray("open_gaps")),
-                contactAt, rs.getString("last_contact_outcome"),
+                instant(rs, "last_contact_at"), rs.getString("last_contact_outcome"),
                 Consent.valueOf(rs.getString("outreach_consent").toUpperCase()), rs.getObject("deceased_date", LocalDate.class),
                 list(rs.getArray("flags")), list(rs.getArray("exclusions")), rs.getObject("snapshot_date", LocalDate.class)));
     }
@@ -239,6 +270,20 @@ public class MemberStore {
             changed += Math.max(count, 0);
         }
         return changed;
+    }
+
+    /** Null when the ID is a source ID. */
+    private static UUID linkId(String id) {
+        try {
+            return UUID.fromString(id);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime value = rs.getObject(column, OffsetDateTime.class);
+        return value == null ? null : value.toInstant();
     }
 
     private static MapSqlParameterSource params(String tenant) {

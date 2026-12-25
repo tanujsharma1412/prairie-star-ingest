@@ -37,7 +37,7 @@ class GoldenMergerTest {
     }
 
     private static GoldenMember only(List<MemberRecord> rows, Claim... claims) {
-        List<GoldenMember> members = GoldenMerger.merge(rows, List.of(claims)).members();
+        List<GoldenMember> members = GoldenMerger.merge(rows, List.of(claims), List.of()).members();
         assertEquals(1, members.size());
         return members.getFirst();
     }
@@ -65,9 +65,9 @@ class GoldenMergerTest {
     @Test
     void differentPhoneOrSexGoesToReviewInsteadOfMerging() {
         var phone = GoldenMerger.merge(List.of(row("M1", "Jon", PHONE, null, "EED"),
-                row("M2", "Jonathan", "(713) 555-0150", null, "EED")), List.of());
+                row("M2", "Jonathan", "(713) 555-0150", null, "EED")), List.of(), List.of());
         var sex = GoldenMerger.merge(List.of(row("M1", "Jon", PHONE, null, "EED"),
-                row("M2", "Jon", "M", PHONE, null, DEC, Consent.GRANTED, null, "EED")), List.of());
+                row("M2", "Jon", "M", PHONE, null, DEC, Consent.GRANTED, null, "EED")), List.of(), List.of());
         for (var result : List.of(phone, sex)) {
             assertEquals(2, result.members().size());
             assertEquals(1, result.reviews().size());
@@ -77,14 +77,14 @@ class GoldenMergerTest {
 
     @Test
     void unusablePhoneNeverMerges() {
-        var result = GoldenMerger.merge(List.of(row("M1", "Jon", "N/A", null, "EED"), row("M2", "Jon", "N/A", null, "EED")), List.of());
+        var result = GoldenMerger.merge(List.of(row("M1", "Jon", "N/A", null, "EED"), row("M2", "Jon", "N/A", null, "EED")), List.of(), List.of());
         assertEquals(2, result.members().size());
         assertEquals(1, result.reviews().size());
     }
 
     @Test
     void householdSharingPhoneAndLastNameStaysSeparate() {
-        var result = GoldenMerger.merge(List.of(row("M1", "Ana", PHONE, null, "EED"), row("M2", "Rosa", PHONE, null, "EED")), List.of());
+        var result = GoldenMerger.merge(List.of(row("M1", "Ana", PHONE, null, "EED"), row("M2", "Rosa", PHONE, null, "EED")), List.of(), List.of());
         assertEquals(2, result.members().size());
         assertTrue(result.reviews().isEmpty());
     }
@@ -102,7 +102,7 @@ class GoldenMergerTest {
     @Test
     void blockOnPossibleDuplicateBlocksBoth() {
         var members = GoldenMerger.merge(List.of(row("M1", "Jon", PHONE, null, "EED"),
-                row("M2", "Jon", "F", "N/A", null, DEC, Consent.REVOKED, null, "EED")), List.of()).members();
+                row("M2", "Jon", "F", "N/A", null, DEC, Consent.REVOKED, null, "EED")), List.of(), List.of()).members();
         assertEquals(List.of("possible_duplicate_blocked"), members.get(0).exclusions());
         assertEquals(List.of("consent_revoked"), members.get(1).exclusions());
     }

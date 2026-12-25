@@ -50,7 +50,7 @@ public final class GoldenMerger {
     }
 
     /** Merges every member ID that shares a last name and birth year. Neither merges nor reviews cross that boundary. */
-    public static Result merge(Collection<MemberRecord> records, Collection<Claim> claims) {
+    public static Result merge(Collection<MemberRecord> records, Collection<Claim> claims, Collection<Contact> contacts) {
         Map<String, List<MemberRecord>> byId =
                 records.stream().collect(Collectors.groupingBy(MemberRecord::memberId, TreeMap::new, Collectors.toList()));
         Map<String, List<String>> clusters = new TreeMap<>();
@@ -64,7 +64,7 @@ public final class GoldenMerger {
 
         List<List<String>> groups = clusters.values().stream()
                 .sorted(Comparator.comparing((List<String> ids) -> ids.getFirst())).toList();
-        List<GoldenMember> merged = groups.stream().map(ids -> combine(ids, byId, claims)).toList();
+        List<GoldenMember> merged = groups.stream().map(ids -> combine(ids, byId, claims, contacts)).toList();
 
         List<GoldenMember> members = new ArrayList<>();
         List<Review> reviews = new ArrayList<>();
@@ -86,11 +86,17 @@ public final class GoldenMerger {
         return new Result(members, reviews);
     }
 
-    private static GoldenMember combine(List<String> ids, Map<String, List<MemberRecord>> byId, Collection<Claim> claims) {
+    private static GoldenMember combine(List<String> ids, Map<String, List<MemberRecord>> byId, Collection<Claim> claims,
+            Collection<Contact> contacts) {
         List<MemberRecord> all = ids.stream().flatMap(id -> byId.get(id).stream()).sorted(NEWEST_FIRST).toList();
         List<MemberRecord> current = ids.stream().map(id -> byId.get(id).stream().min(NEWEST_FIRST).orElseThrow())
                 .sorted(NEWEST_FIRST).toList();
         MemberRecord newest = all.getFirst();
+        // The last contact is whichever happened latest, whether we logged it or an export reported it.
+        Contact lastContact = contacts.stream().filter(c -> ids.contains(c.memberId()))
+                .max(Comparator.comparing(Contact::occurredAt).thenComparing(Contact::outcome))
+                .filter(c -> newest.lastContactAt() == null || !c.occurredAt().isBefore(newest.lastContactAt()))
+                .orElse(new Contact(newest.memberId(), newest.lastContactOutcome(), newest.lastContactAt()));
         String phone = newestValidPhone(all);
         List<Gap> gaps = gaps(ids, byId, claims);
         List<String> open = gaps.stream().filter(g -> g.status().equals(Gap.OPEN)).map(Gap::code).toList();
@@ -105,7 +111,7 @@ public final class GoldenMerger {
         if (phone == null) {
             flags.add("phone_unusable");
         }
-        if ("wrong_number".equals(newest.lastContactOutcome())) {
+        if ("wrong_number".equals(lastContact.outcome())) {
             flags.add("last_contact_wrong_number");
         }
         if (current.stream().map(MemberRecord::careManager).filter(Objects::nonNull).distinct().count() > 1) {
@@ -128,7 +134,7 @@ public final class GoldenMerger {
                 firstPresent(all, MemberRecord::preferredLanguage), phone, firstPresent(all, MemberRecord::careManager),
                 current.stream().map(MemberRecord::riskLevel).filter(Objects::nonNull)
                         .max(Comparator.comparingInt(Prioritizer::riskRank)).orElse(null),
-                gaps, open, newest.lastContactAt(), newest.lastContactOutcome(), consent, deceased,
+                gaps, open, lastContact.occurredAt(), lastContact.outcome(), consent, deceased,
                 List.copyOf(flags), List.copyOf(exclusions),
                 all.stream().map(MemberRecord::snapshotDate).max(Comparator.naturalOrder()).orElseThrow());
     }

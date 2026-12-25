@@ -1,6 +1,7 @@
 package com.prairiestar.ingest.store;
 
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -13,6 +14,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.prairiestar.ingest.merge.Contact;
 import com.prairiestar.ingest.merge.GoldenMerger;
 import com.prairiestar.ingest.merge.MemberRecord;
 import com.prairiestar.ingest.store.ExportParser.InvalidRecord;
@@ -90,6 +92,33 @@ public class IngestService {
         return new Summary(data.size(), added, rows.size() - added, rejected.size());
     }
 
+    public record SavedOutcome(MemberStore.Outcome outcome, boolean replayed) {
+    }
+
+    /**
+     * The tenant lock makes a second request with the same key wait, so it finds the stored row instead of adding one.
+     * shortcut: calls wait while a page of the same tenant loads, move to a per-key lock if imports get long.
+     */
+    @Transactional
+    public SavedOutcome outcome(String tenant, String id, String key, Contact request) {
+        String member = store.memberId(tenant, id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Member not found"));
+        // Postgres keeps microseconds.
+        Contact contact = new Contact(member, request.outcome(), request.occurredAt().truncatedTo(ChronoUnit.MICROS));
+        String hash = ExportParser.sha256(String.join("\n", member, contact.outcome(), contact.occurredAt().toString()));
+        store.lock(tenant);
+        var stored = store.outcome(tenant, key);
+        if (stored.isPresent()) {
+            if (!stored.get().requestHash().equals(hash)) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Idempotency-Key was already used for a different request");
+            }
+            return new SavedOutcome(stored.get().outcome(), true);
+        }
+        store.saveOutcome(tenant, key, hash, contact);
+        rebuild(tenant, Set.of(member));
+        return new SavedOutcome(store.outcome(tenant, key).orElseThrow().outcome(), false);
+    }
+
     /**
      * Rebuilds even when every row was already stored, so sending a file again also repairs golden records
      * after a rule change.
@@ -111,6 +140,7 @@ public class IngestService {
         });
         Map<String, List<MemberRecord>> records = byMember(store.raw(tenant, linkIds.keySet()));
         var claims = store.claims(tenant, linkIds.keySet()).stream().collect(Collectors.groupingBy(c -> c.memberId()));
+        var contacts = store.contacts(tenant, linkIds.keySet()).stream().collect(Collectors.groupingBy(c -> c.memberId()));
 
         List<StoredMember> golden = new ArrayList<>();
         List<GoldenMerger.Review> reviews = new ArrayList<>();
@@ -118,7 +148,8 @@ public class IngestService {
             List<String> ids = group.stream().map(Link::memberId).toList();
             GoldenMerger.Result result = GoldenMerger.merge(
                     ids.stream().flatMap(id -> records.get(id).stream()).toList(),
-                    ids.stream().flatMap(id -> claims.getOrDefault(id, List.of()).stream()).toList());
+                    ids.stream().flatMap(id -> claims.getOrDefault(id, List.of()).stream()).toList(),
+                    ids.stream().flatMap(id -> contacts.getOrDefault(id, List.of()).stream()).toList());
             result.members().forEach(m -> golden.add(new StoredMember(linkIds.get(m.memberIds().getFirst()), m)));
             reviews.addAll(result.reviews());
         }
